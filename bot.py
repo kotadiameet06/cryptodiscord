@@ -32,7 +32,6 @@ BASES = {
 TOP_N = int(os.getenv("TOP_N", 20))                     # watch the top N 24h gainers...
 MIN_24H_GAIN = float(os.getenv("MIN_24H_GAIN", 5.0))    # ...with 24h change above this %
 LOOKBACK_DAYS = float(os.getenv("LOOKBACK_DAYS", 7))    # "7-day high"
-MIN_24H_VOLUME = float(os.getenv("MIN_24H_VOLUME", 45_000_000))  # min 24h turnover in USDT
 
 # True  = check the still-forming 5m candle (alert the moment a new 7d high prints)
 # False = check only closed 5m candles (alert up to 5 min later, fewer false alarms)
@@ -41,7 +40,7 @@ USE_LIVE_CANDLE = os.getenv("USE_LIVE_CANDLE", "true").lower() == "true"
 REQUIRE_FULL_WINDOW = os.getenv("REQUIRE_FULL_WINDOW", "true").lower() == "true"
 
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", 15))     # seconds between scans
-COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", 20))       # min minutes between alerts per coin
+COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", 30))       # min minutes between alerts per coin
 # Debug: comma-separated coins to explain in the logs, e.g. DEBUG_SYMBOLS=IDOLUSDT
 DEBUG_SYMBOLS = {x.strip().upper() for x in os.getenv("DEBUG_SYMBOLS", "").split(",") if x.strip()}
 
@@ -141,8 +140,7 @@ def bybit_gainers(perp):
         return []
     return [{"id": t["symbol"], "name": t["symbol"],
              "change": float(t["price24hPcnt"]) * 100,
-             "price": float(t["lastPrice"]),
-             "volume": float(t["turnover24h"])}
+             "price": float(t["lastPrice"])}
             for t in d["result"]["list"] if t["symbol"] in perp]
 
 
@@ -177,9 +175,7 @@ def okx_gainers(perp):
                 continue
             rows.append({"id": t["instId"],
                          "name": t["instId"].replace("-SWAP", "").replace("-", ""),
-                         "change": (last / op - 1) * 100, "price": last,
-                         # volCcy24h is in base coin for linear swaps -> convert to USDT
-                         "volume": float(t["volCcy24h"]) * last})
+                         "change": (last / op - 1) * 100, "price": last})
     return rows
 
 
@@ -210,8 +206,7 @@ def binance_gainers(perp):
         return []
     return [{"id": t["symbol"], "name": t["symbol"],
              "change": float(t["priceChangePercent"]),
-             "price": float(t["lastPrice"]),
-             "volume": float(t["quoteVolume"])}
+             "price": float(t["lastPrice"])}
             for t in d if t["symbol"] in perp]
 
 
@@ -234,16 +229,12 @@ ADAPTERS = {
 load_perp_symbols, _gainers, _klines, trade_url = ADAPTERS[EXCHANGE]
 
 _last_rank = []
-_all_volume = {}
 
 
 def top_gainers(perp):
-    """Top-N 24h gainers (24h volume above MIN_24H_VOLUME) whose 24h change is above MIN_24H_GAIN."""
+    """Top-N 24h gainers whose 24h change is above MIN_24H_GAIN."""
     global _last_rank
-    all_rows = _gainers(perp)
-    _all_volume.clear()
-    _all_volume.update({r["id"]: r["volume"] for r in all_rows})
-    rows = [r for r in all_rows if r["volume"] > MIN_24H_VOLUME]
+    rows = _gainers(perp)
     rows.sort(key=lambda x: x["change"], reverse=True)
     _last_rank = rows
     return [r for r in rows[:TOP_N] if r["change"] > MIN_24H_GAIN]
@@ -401,12 +392,7 @@ def debug_report(perp, info):
             continue
         rank = next((i + 1 for i, r in enumerate(_last_rank) if r["id"] == sid), None)
         if rank is None:
-            vol = _all_volume.get(sid)
-            if vol is not None:
-                log.info("DEBUG %s: 24h volume %.1fM < required %.1fM -> NOT scanned",
-                         name, vol / 1e6, MIN_24H_VOLUME / 1e6)
-            else:
-                log.info("DEBUG %s: no ticker data this scan", name)
+            log.info("DEBUG %s: no ticker data this scan", name)
             continue
         change = _last_rank[rank - 1]["change"]
         head = f"DEBUG {name}: 24h {change:+.1f}% (rank {rank}/{len(_last_rank)} on {EXCHANGE})"
@@ -472,7 +458,7 @@ def main():
     last_in_list = {}       # id -> unix time it was last a candidate
 
     send_discord(content=f"✅ 7-day-high scanner online ({EXCHANGE}). Top {TOP_N} gainers with "
-                         f"24h change > {MIN_24H_GAIN:g}% and 24h volume > {MIN_24H_VOLUME / 1e6:g}M USDT | alert when a coin makes a new "
+                         f"24h change > {MIN_24H_GAIN:g}% | alert when a coin makes a new "
                          f"{LOOKBACK_DAYS:g}-day high on 5m "
                          f"({'live candle' if USE_LIVE_CANDLE else 'closed candles'})")
     log.info("Started on %s. Scanning every %ss", EXCHANGE, SCAN_INTERVAL)
