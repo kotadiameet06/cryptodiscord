@@ -7,6 +7,10 @@ Strategy:
   - Alert when the 5m candle makes a NEW HIGH above the highest high of the previous ~7 days
     (live candle by default, so the alert comes the moment the high is made)
 
+TradFi mode (TRADFI_ENABLED=true): the SAME strategy also runs on US stock top gainers,
+but only while the US market is open (Mon-Fri 09:30-16:00 New York time). Crypto keeps
+scanning 24/7. Stock data comes from Yahoo Finance's public endpoints.
+
 Signals only. It does NOT place trades. Uses public market data, no API keys.
 """
 
@@ -18,6 +22,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -32,7 +38,6 @@ BASES = {
 TOP_N = int(os.getenv("TOP_N", 20))                     # watch the top N 24h gainers...
 MIN_24H_GAIN = float(os.getenv("MIN_24H_GAIN", 5.0))    # ...with 24h change above this %
 LOOKBACK_DAYS = float(os.getenv("LOOKBACK_DAYS", 7))    # "7-day high"
-MIN_24H_VOLUME = float(os.getenv("MIN_24H_VOLUME", 45_000_000))  # min 24h turnover in USDT
 
 # True  = check the still-forming 5m candle (alert the moment a new 7d high prints)
 # False = check only closed 5m candles (alert up to 5 min later, fewer false alarms)
@@ -41,12 +46,21 @@ USE_LIVE_CANDLE = os.getenv("USE_LIVE_CANDLE", "true").lower() == "true"
 REQUIRE_FULL_WINDOW = os.getenv("REQUIRE_FULL_WINDOW", "true").lower() == "true"
 
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", 15))     # seconds between scans
-COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", 20))       # min minutes between alerts per coin
+COOLDOWN_MIN = int(os.getenv("COOLDOWN_MIN", 30))       # min minutes between alerts per coin
 # Debug: comma-separated coins to explain in the logs, e.g. DEBUG_SYMBOLS=IDOLUSDT
 DEBUG_SYMBOLS = {x.strip().upper() for x in os.getenv("DEBUG_SYMBOLS", "").split(",") if x.strip()}
 
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
 DISCORD_CHANNEL_ID = os.getenv("DISCORD_CHANNEL_ID", "")
+
+# ---- TradFi (US stocks, scanned only while the US market is open) ----
+TRADFI_ENABLED = os.getenv("TRADFI_ENABLED", "true").lower() == "true"
+TRADFI_TOP_N = int(os.getenv("TRADFI_TOP_N", 20))                 # top N day gainers to watch
+TRADFI_MIN_GAIN = float(os.getenv("TRADFI_MIN_GAIN", 5.0))        # ...with day change above this %
+TRADFI_MIN_PRICE = float(os.getenv("TRADFI_MIN_PRICE", 2.0))      # skip penny stocks
+TRADFI_SCAN_INTERVAL = int(os.getenv("TRADFI_SCAN_INTERVAL", 30)) # seconds between stock scans
+# Skip stocks with fewer trading days than this inside the lookback (new IPOs have no real 7d high)
+TRADFI_MIN_TRADING_DAYS = int(os.getenv("TRADFI_MIN_TRADING_DAYS", 4))
 # ----------------------------------------------------------------------
 
 TF5_MS = 5 * 60 * 1000
@@ -141,8 +155,7 @@ def bybit_gainers(perp):
         return []
     return [{"id": t["symbol"], "name": t["symbol"],
              "change": float(t["price24hPcnt"]) * 100,
-             "price": float(t["lastPrice"]),
-             "volume": float(t["turnover24h"])}
+             "price": float(t["lastPrice"])}
             for t in d["result"]["list"] if t["symbol"] in perp]
 
 
@@ -177,9 +190,7 @@ def okx_gainers(perp):
                 continue
             rows.append({"id": t["instId"],
                          "name": t["instId"].replace("-SWAP", "").replace("-", ""),
-                         "change": (last / op - 1) * 100, "price": last,
-                         # volCcy24h is in base coin for linear swaps -> convert to USDT
-                         "volume": float(t["volCcy24h"]) * last})
+                         "change": (last / op - 1) * 100, "price": last})
     return rows
 
 
@@ -210,8 +221,7 @@ def binance_gainers(perp):
         return []
     return [{"id": t["symbol"], "name": t["symbol"],
              "change": float(t["priceChangePercent"]),
-             "price": float(t["lastPrice"]),
-             "volume": float(t["quoteVolume"])}
+             "price": float(t["lastPrice"])}
             for t in d if t["symbol"] in perp]
 
 
@@ -234,16 +244,12 @@ ADAPTERS = {
 load_perp_symbols, _gainers, _klines, trade_url = ADAPTERS[EXCHANGE]
 
 _last_rank = []
-_all_volume = {}
 
 
 def top_gainers(perp):
-    """Top-N 24h gainers (24h volume above MIN_24H_VOLUME) whose 24h change is above MIN_24H_GAIN."""
+    """Top-N 24h gainers whose 24h change is above MIN_24H_GAIN."""
     global _last_rank
-    all_rows = _gainers(perp)
-    _all_volume.clear()
-    _all_volume.update({r["id"]: r["volume"] for r in all_rows})
-    rows = [r for r in all_rows if r["volume"] > MIN_24H_VOLUME]
+    rows = _gainers(perp)
     rows.sort(key=lambda x: x["change"], reverse=True)
     _last_rank = rows
     return [r for r in rows[:TOP_N] if r["change"] > MIN_24H_GAIN]
@@ -391,6 +397,252 @@ def send_signal(g, rank, res):
     log.info("SIGNAL sent for %s", g["name"])
 
 
+# ----------------------- TradFi: US stocks (Yahoo) ---------------------
+NY = ZoneInfo("America/New_York")
+YF_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+yf_session = requests.Session()
+yf_session.headers.update({"User-Agent": YF_UA, "Accept": "application/json,text/plain,*/*"})
+_yf_crumb = None
+_yf_lock = threading.Lock()
+
+STOCK_FIVE = {}          # symbol -> {open_ts_ms: high}  (5m candles, regular session only)
+TF_LAST_SIGNAL = {}      # symbol -> unix time of last alert
+TF_LAST_IN_LIST = {}     # symbol -> unix time it was last a candidate
+_tf_last_scan = 0.0
+_tf_closed_until = 0.0   # holiday / early-close back-off
+_tf_announced_open = False
+
+STALE_MS = 15 * 60 * 1000   # newest 5m candle older than this => market closed/halted
+
+
+def us_market_open():
+    """Regular session Mon-Fri 09:30-16:00 New York time. Holidays and early closes are
+    caught separately: their candles go stale and the scan pauses itself."""
+    now = datetime.now(NY)
+    if now.weekday() >= 5:
+        return False
+    mins = now.hour * 60 + now.minute
+    return 9 * 60 + 30 <= mins < 16 * 60
+
+
+def yf_refresh_crumb():
+    global _yf_crumb
+    with _yf_lock:
+        try:
+            yf_session.get("https://fc.yahoo.com", timeout=10)    # sets the cookie (404 is normal)
+            r = yf_session.get("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=10)
+            if r.status_code == 200 and r.text and "<" not in r.text:
+                _yf_crumb = r.text.strip()
+                return True
+        except requests.RequestException as e:
+            log.warning("Yahoo crumb refresh failed: %s", e)
+    return False
+
+
+def yf_get(path, params=None, retries=3):
+    url = "https://query1.finance.yahoo.com" + path
+    for attempt in range(retries):
+        try:
+            p = dict(params or {})
+            if _yf_crumb:
+                p["crumb"] = _yf_crumb
+            r = yf_session.get(url, params=p, timeout=10)
+            if r.status_code in (401, 403):
+                yf_refresh_crumb()
+                time.sleep(1)
+                continue
+            if r.status_code == 429:
+                log.warning("Yahoo rate limited, sleeping %ss", 10 * (attempt + 1))
+                time.sleep(10 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            log.warning("Yahoo %s failed (%s) attempt %d", path, e, attempt + 1)
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def stock_gainers():
+    """Yahoo's predefined day_gainers screener -> top-N above TRADFI_MIN_GAIN."""
+    d = yf_get("/v1/finance/screener/predefined/saved",
+               {"formatted": "false", "scrIds": "day_gainers", "count": 100,
+                "region": "US", "lang": "en-US"})
+    try:
+        quotes = d["finance"]["result"][0]["quotes"]
+    except (TypeError, KeyError, IndexError):
+        return []
+    rows = []
+    for q in quotes:
+        try:
+            if q.get("quoteType") not in (None, "EQUITY", "ETF"):
+                continue
+            price = float(q["regularMarketPrice"])
+            change = float(q["regularMarketChangePercent"])
+            sym = q["symbol"]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if price < TRADFI_MIN_PRICE:
+            continue
+        rows.append({"id": sym, "name": sym, "full": q.get("shortName") or sym,
+                     "change": change, "price": price, "volume": q.get("regularMarketVolume")})
+    rows.sort(key=lambda x: x["change"], reverse=True)
+    return [r for r in rows[:TRADFI_TOP_N] if r["change"] > TRADFI_MIN_GAIN]
+
+
+def stock_candles(sym, since_s):
+    """5m regular-session candles since `since_s` -> {open_ts_ms: high}; last one is forming."""
+    d = yf_get(f"/v8/finance/chart/{quote(sym, safe='')}",
+               {"interval": "5m", "period1": int(since_s), "period2": int(time.time()) + 300,
+                "includePrePost": "false"})
+    try:
+        res = d["chart"]["result"][0]
+        stamps = res["timestamp"]
+        highs = res["indicators"]["quote"][0]["high"]
+    except (TypeError, KeyError, IndexError):
+        return None
+    out = {int(t) * 1000: float(h) for t, h in zip(stamps, highs) if h is not None}
+    return out or None
+
+
+def refresh_stock(sym):
+    now = time.time()
+    keep_s = (LOOKBACK_DAYS + 3) * 86400
+    c = STOCK_FIVE.get(sym)
+    if c is None:
+        rows = stock_candles(sym, now - keep_s)
+        if not rows:
+            return False
+        STOCK_FIVE[sym] = rows
+        return True
+    # refetch from just before our newest candle so any gap (e.g. overnight) is filled
+    rows = stock_candles(sym, max(c) / 1000 - 600)
+    if not rows:
+        return False
+    c.update(rows)
+    cutoff = (now - keep_s) * 1000
+    for t in [t for t in c if t < cutoff]:
+        del c[t]
+    return True
+
+
+def check_stock(sym):
+    if not refresh_stock(sym):
+        return None
+    five = STOCK_FIVE[sym]
+    ts = sorted(five)
+    if ts and int(time.time() * 1000) - ts[-1] > STALE_MS:
+        return {"status": "stale"}                          # closed, halted or holiday
+    if USE_LIVE_CANDLE:
+        ts_c = ts[-1]                                       # forming candle
+    else:
+        if len(ts) < 2:
+            return None
+        ts_c = ts[-2]                                       # last closed candle
+    prior = [(t, h) for t, h in five.items() if ts_c - WINDOW_MS <= t < ts_c]
+    if not prior:
+        return {"status": "no_history"}
+    if REQUIRE_FULL_WINDOW:
+        days = {datetime.fromtimestamp(t / 1000, NY).date() for t, _ in prior}
+        if len(days) < TRADFI_MIN_TRADING_DAYS:
+            return {"status": "short_history"}
+    prev_high = max(h for _, h in prior)
+    cur_high = five[ts_c]
+    return {
+        "status": "ok",
+        "candle_ts": int(ts_c),
+        "cur_high": cur_high,
+        "prev_high": prev_high,
+        "breakout_pct": (cur_high / prev_high - 1) * 100,
+        "signal": bool(cur_high > prev_high),
+    }
+
+
+def safe_check_stock(sym):
+    try:
+        return check_stock(sym)
+    except Exception:
+        log.exception("Stock check failed for %s", sym)
+        return None
+
+
+def send_stock_signal(g, rank, res):
+    candle_at = datetime.fromtimestamp(res["candle_ts"] / 1000, tz=NY)
+    days = f"{LOOKBACK_DAYS:g}"
+    vol = g.get("volume")
+    embed = {
+        "title": f"🏛️ STOCK {days}-DAY HIGH: {g['name']}",
+        "color": 0x3498DB,
+        "description": (
+            f"**{g['full']}**\n"
+            f"**New {days}-day high on the 5m chart**\n\n"
+            f"**New high:** {fmt(res['cur_high'])}\n"
+            f"**Previous {days}d high:** {fmt(res['prev_high'])} "
+            f"(+{res['breakout_pct']:.2f}% above)\n"
+            f"**Price now:** {fmt(g['price'])}\n"
+            f"**Day change:** {g['change']:+.2f}% (gainer rank #{rank})\n"
+            + (f"**Volume today:** {int(vol):,}\n" if vol else "")
+            + f"**5m candle opened:** {candle_at.strftime('%Y-%m-%d %H:%M ET')}\n\n"
+            f"[Open on Yahoo Finance](https://finance.yahoo.com/quote/{quote(g['id'], safe='')})"
+        ),
+        "footer": {"text": "Data: Yahoo Finance (may lag). Signal only - not financial advice."},
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    send_discord(embed=embed)
+    log.info("STOCK SIGNAL sent for %s", g["name"])
+
+
+def scan_tradfi():
+    """One pass over US stock gainers. Does nothing outside regular market hours."""
+    global _tf_last_scan, _tf_closed_until, _tf_announced_open
+    if not TRADFI_ENABLED:
+        return
+    now = time.time()
+    if not us_market_open():
+        if _tf_announced_open:
+            _tf_announced_open = False
+            send_discord(content="🔕 US market closed - stock scanning paused (crypto continues).")
+        return
+    if now < _tf_closed_until or now - _tf_last_scan < TRADFI_SCAN_INTERVAL:
+        return
+    _tf_last_scan = now
+
+    gainers = stock_gainers()
+    ids = [g["id"] for g in gainers]
+    rank_of = {g["id"]: i + 1 for i, g in enumerate(gainers)}
+    meta = {g["id"]: g for g in gainers}
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = dict(zip(ids, ex.map(safe_check_stock, ids)))
+
+    live = [r for r in results.values() if r is not None]
+    if ids and live and all(r.get("status") == "stale" for r in live):
+        _tf_closed_until = now + 600
+        log.info("Stock candles are stale during market hours (holiday/early close?). "
+                 "Pausing stock scan for 10 min.")
+        return
+    if live and not _tf_announced_open and any(r.get("status") != "stale" for r in live):
+        _tf_announced_open = True
+        send_discord(content=f"🔔 US market open - also scanning top {TRADFI_TOP_N} stock gainers "
+                             f"(day change > {TRADFI_MIN_GAIN:g}%).")
+
+    hits = []
+    for sym in ids:
+        TF_LAST_IN_LIST[sym] = time.time()
+        res = results.get(sym)
+        if res and res.get("signal") and time.time() - TF_LAST_SIGNAL.get(sym, 0) >= COOLDOWN_MIN * 60:
+            send_stock_signal(meta[sym], rank_of[sym], res)
+            TF_LAST_SIGNAL[sym] = time.time()
+            hits.append(sym)
+
+    for sym in list(STOCK_FIVE):                            # forget stocks that left the list for 2h
+        if sym not in meta and time.time() - TF_LAST_IN_LIST.get(sym, 0) > 7200:
+            STOCK_FIVE.pop(sym, None)
+
+    log.info("Scanned %d stock gainers | alerts this scan: %s", len(ids), ", ".join(hits) or "none")
+
+
 # ------------------------------ Debug ---------------------------------
 def debug_report(perp, info):
     """Explain in the logs why chosen coins did or did not trigger."""
@@ -401,12 +653,7 @@ def debug_report(perp, info):
             continue
         rank = next((i + 1 for i, r in enumerate(_last_rank) if r["id"] == sid), None)
         if rank is None:
-            vol = _all_volume.get(sid)
-            if vol is not None:
-                log.info("DEBUG %s: 24h volume %.1fM < required %.1fM -> NOT scanned",
-                         name, vol / 1e6, MIN_24H_VOLUME / 1e6)
-            else:
-                log.info("DEBUG %s: no ticker data this scan", name)
+            log.info("DEBUG %s: no ticker data this scan", name)
             continue
         change = _last_rank[rank - 1]["change"]
         head = f"DEBUG {name}: 24h {change:+.1f}% (rank {rank}/{len(_last_rank)} on {EXCHANGE})"
@@ -472,9 +719,11 @@ def main():
     last_in_list = {}       # id -> unix time it was last a candidate
 
     send_discord(content=f"✅ 7-day-high scanner online ({EXCHANGE}). Top {TOP_N} gainers with "
-                         f"24h change > {MIN_24H_GAIN:g}% and 24h volume > {MIN_24H_VOLUME / 1e6:g}M USDT | alert when a coin makes a new "
+                         f"24h change > {MIN_24H_GAIN:g}% | alert when a coin makes a new "
                          f"{LOOKBACK_DAYS:g}-day high on 5m "
-                         f"({'live candle' if USE_LIVE_CANDLE else 'closed candles'})")
+                         f"({'live candle' if USE_LIVE_CANDLE else 'closed candles'})"
+                         + (f"\n🏛️ TradFi: US stock gainers scanned only while the market is open "
+                            f"(Mon-Fri 09:30-16:00 ET)" if TRADFI_ENABLED else ""))
     log.info("Started on %s. Scanning every %ss", EXCHANGE, SCAN_INTERVAL)
 
     while True:
@@ -518,6 +767,11 @@ def main():
                 debug_report(perp, info)
         except Exception:
             log.exception("Scan loop error")
+
+        try:
+            scan_tradfi()
+        except Exception:
+            log.exception("TradFi scan error")
 
         time.sleep(max(1, SCAN_INTERVAL - (time.time() - loop_start)))
 
